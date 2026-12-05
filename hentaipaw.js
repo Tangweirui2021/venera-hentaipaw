@@ -30,7 +30,7 @@ class HentaiPaw extends ComicSource {
     minAppVersion = "1.6.0"
 
     // update url
-    url = "https://cdn.jsdelivr.net/gh/OWNER/REPO@main/hentaipaw.js"
+    url = "https://cdn.jsdelivr.net/gh/Tangweirui2021/venera-hentaipaw@main/hentaipaw.js"
 
     baseUrl = "https://zh.hentaipaw.com"
 
