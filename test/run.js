@@ -170,6 +170,7 @@ async function main() {
     suite.runUnit(source)
     await suite.runSearchMock(source)
     await suite.runIndexBuilderMock(source)
+    await suite.runLocalizedEntityMock(source)
 
     if (dir) {
         await suite.runOffline(source, (name) => fs.readFileSync(path.join(dir, name), "utf8"), (name) => fs.existsSync(path.join(dir, name)))

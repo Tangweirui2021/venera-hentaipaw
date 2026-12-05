@@ -25,7 +25,7 @@ class HentaiPaw extends ComicSource {
 
     key = "hentaipaw"
 
-    version = "1.1.0"
+    version = "1.1.1"
 
     minAppVersion = "1.6.0"
 
@@ -77,6 +77,23 @@ class HentaiPaw extends ComicSource {
         5: "Spanish",
     }
 
+    /// Known cross-language entity aliases which cannot be discovered through
+    /// the site's title search reliably. Extend this small map as needed.
+    static entityAliasHints = {
+        "乱馬": { type: "parodies", name: "ranma 12" },
+        "乱马": { type: "parodies", name: "ranma 12" },
+        "亂馬": { type: "parodies", name: "ranma 12" },
+        "亂马": { type: "parodies", name: "ranma 12" },
+        "乱馬½": { type: "parodies", name: "ranma 12" },
+        "乱马½": { type: "parodies", name: "ranma 12" },
+        "亂馬½": { type: "parodies", name: "ranma 12" },
+        "らんま": { type: "parodies", name: "ranma 12" },
+        "らんま½": { type: "parodies", name: "ranma 12" },
+        "早乙女乱馬": { type: "parodies", name: "ranma 12" },
+        "早乙女乱马": { type: "parodies", name: "ranma 12" },
+    }
+
+
     /// country code of the flag shown on a comic card -> language
     static flagLanguages = {
         cn: "Chinese",
@@ -109,6 +126,11 @@ class HentaiPaw extends ComicSource {
     /// Searching an entity is different from searching article titles: the
     /// latter does not return all articles associated with that entity.
     entitySearchIndexKey = "entitySearchIndex:"
+
+    /// Never make a search look stuck by scanning a large index indefinitely.
+    maxEntityIndexPagesPerSearch = 3
+
+    maxEntityDiscoveryPages = 3
 
     _entitySearchIndexes = {}
 
@@ -685,20 +707,16 @@ class HentaiPaw extends ComicSource {
             return {
                 items: [], matches: this.findEntityMatches(type, keyword),
                 nextPage: cached.maxPage + 1, maxPage: cached.maxPage, complete: true,
+                scanBoundary: cached.scanBoundary,
             }
         }
         const target = String(keyword || "").trim()
         const targetKey = this.entityNameKey(target)
         const matches = []
         const items = []
-        // Cached aliases may match a name whose canonical position is earlier
-        // than the scan checkpoint; in that case resolveEntity has returned.
         let number = Math.max(1, cached && cached.nextPage || 1)
-        // A previous early match may have stopped after the canonical position
-        // of this name. Cached aliases are checked first; if there is no hit,
-        // restart before the checkpoint rather than silently skipping a range.
-        const scannedItems = cached && Array.isArray(cached.items) ? cached.items : []
         let scanBoundary = cached && cached.scanBoundary
+        const scannedItems = cached && Array.isArray(cached.items) ? cached.items : []
         if (!scanBoundary && scannedItems.length > 0) {
             const last = scannedItems[scannedItems.length - 1]
             scanBoundary = last.canonicalName || last.name
@@ -708,7 +726,10 @@ class HentaiPaw extends ComicSource {
         }
         let maxPage = Math.max(1, cached && cached.maxPage || 1)
         let complete = false
-        while (number <= maxPage) {
+        let loaded = 0
+        // A name lookup is interactive work, not a background index build.
+        // Leave the remaining pages for a later lookup or the settings action.
+        while (number <= maxPage && loaded < this.maxEntityIndexPagesPerSearch) {
             const body = await this.get(`/${type}?page=${number}`)
             const page = this.parsePage(body)
             const pageItems = this.parseEntityIndex(body, type)
@@ -721,48 +742,140 @@ class HentaiPaw extends ComicSource {
                 || this.entityNameKey(item.canonicalName) === targetKey))
             const last = pageItems[pageItems.length - 1]
             scanBoundary = last ? (last.canonicalName || last.name) : scanBoundary
+            number++
+            loaded++
             if (matches.length > 0 || (last && this.entityNameCompare(scanBoundary, target) > 0)) {
                 break
             }
-            number++
         }
-        complete = number >= maxPage
+        complete = number > maxPage
         return {
             items: items,
             matches: matches.map((item) => ({ ...item, type: type })),
-            nextPage: number + 1, maxPage: maxPage, complete: complete,
+            nextPage: number, maxPage: maxPage, complete: complete,
             scanBoundary: scanBoundary,
         }
     }
 
     /** Resolve an exact entity name, persisting all newly scanned pages. */
-    async resolveEntity(type, keyword) {
+    async resolveEntity(type, keyword, search = null) {
         const cached = this.findEntityMatches(type, keyword)
         if (cached.length > 0) {
             return cached
         }
-        if (type === "auto") {
-            for (const candidate of HentaiPaw.indexTypes) {
-                const matches = await this.resolveEntity(candidate, keyword)
-                if (matches.length > 0) {
+        // Canonical English names are cheap to find in the sorted index.
+        // Localized names may sort completely differently, so discover their
+        // IDs from related articles instead of scanning the whole index.
+        if (this.canUseEntityIndexOrder(keyword)) {
+            if (type === "auto") {
+                // Without a type hint, related details are both faster and
+                // more reliable than trying every large alphabetical index.
+                return this.discoverEntitiesFromArticles("auto", keyword, search)
+            }
+            const result = await this.readEntityIndexPages(type, keyword)
+            const old = this.readEntitySearchIndex(type)
+            const index = old && Array.isArray(old.items) ? old : {
+                items: [], aliases: [], nextPage: 1, maxPage: 1, complete: false,
+            }
+            this.mergeEntitySearchIndex(index, result.items)
+            index.nextPage = Math.max(index.nextPage || 1, result.nextPage)
+            index.maxPage = result.maxPage
+            index.complete = Boolean(index.complete || result.complete)
+            index.scanBoundary = result.scanBoundary
+            index.updateTime = Date.now()
+            this.saveEntitySearchIndex(type, index)
+            if (result.matches.length > 0) {
+                return result.matches
+            }
+        }
+        return this.discoverEntitiesFromArticles(type, keyword, search)
+    }
+
+    /**
+     * Discover entities from details of articles found by the title search.
+     * This is the bridge between a localized title (e.g. 乱馬) and an entity
+     * whose index only contains another language (e.g. ranma 12 / 乱马½).
+     */
+    async discoverEntitiesFromArticles(type, keyword, search = null, trustedHint = false) {
+        const query = String(keyword || "").trim()
+        if (!query) {
+            return []
+        }
+        search = search || this.parsePage(await this.get(`/articles/search?keyword=${encodeURIComponent(query)}&page=1`))
+        const candidates = []
+        for (const card of search.cards.slice(0, this.maxEntityDiscoveryPages)) {
+            candidates.push(card.id)
+        }
+        if (search.articles !== null) {
+            for (const article of search.articles.slice(0, this.maxEntityDiscoveryPages)) {
+                if (article && article.id !== undefined && !candidates.includes(String(article.id))) {
+                    candidates.push(String(article.id))
+                }
+            }
+        }
+        const matches = []
+        const seen = new Set()
+        const queryKey = this.entityNameKey(query)
+        for (const id of candidates) {
+            const body = await this.get(`/articles/${id}`)
+            if (/<title>\s*404\b/.test(body)) {
+                continue
+            }
+            const page = this.parsePage(body)
+            const titleKey = this.entityNameKey(page.title)
+            // Search terms can be normalized by the site (e.g. 馬 -> 马).
+            // If neither side contains the query, this detail is unrelated.
+            if (!trustedHint && !titleKey.includes(queryKey) && !queryKey.includes(titleKey)
+                && !this.hasLooseCjkMatch(titleKey, queryKey)) {
+                continue
+            }
+            for (const entity of page.entities) {
+                if (type !== "auto" && entity.type !== type) {
+                    continue
+                }
+                if (seen.has(entity.type + ":" + entity.id)) {
+                    continue
+                }
+                const nameKey = this.entityNameKey(entity.name)
+                const relevant = (trustedHint && entity.type === type)
+                    || entity.type === "parodies"
+                    || nameKey.includes(queryKey) || queryKey.includes(nameKey)
+                    || this.hasLooseCjkMatch(nameKey, queryKey)
+                if (!relevant) {
+                    continue
+                }
+                seen.add(entity.type + ":" + entity.id)
+                this.learnEntityAlias(entity.type, entity.id, entity.name)
+                this.learnEntityAlias(entity.type, entity.id, query)
+                matches.push({ ...entity })
+                if (trustedHint) {
                     return matches
                 }
             }
-            return []
         }
-        const result = await this.readEntityIndexPages(type, keyword)
-        const old = this.readEntitySearchIndex(type)
-        const index = old && Array.isArray(old.items) ? old : {
-            items: [], aliases: [], nextPage: 1, maxPage: 1, complete: false,
+        return matches
+    }
+
+    /** Tolerate common simplified/traditional variants in title matching. */
+    hasLooseCjkMatch(text, query) {
+        const variants = {
+            "馬": "马", "马": "馬", "亂": "乱", "乱": "亂",
+            "髮": "发", "发": "髮", "園": "园", "园": "園",
+            "愛": "爱", "爱": "愛", "華": "华", "华": "華",
+            "麗": "丽", "丽": "麗", "夢": "梦", "梦": "夢",
         }
-        this.mergeEntitySearchIndex(index, result.items)
-        index.nextPage = Math.max(index.nextPage || 1, result.nextPage)
-        index.maxPage = result.maxPage
-        index.complete = Boolean(result.complete)
-        index.scanBoundary = result.scanBoundary
-        index.updateTime = Date.now()
-        this.saveEntitySearchIndex(type, index)
-        return result.matches
+        const normalize = (value) => String(value).split("").map((char) => variants[char] || char).join("")
+        const a = normalize(this.entityNameKey(text))
+        const b = normalize(this.entityNameKey(query))
+        return a.length > 0 && b.length > 0 && (a.includes(b) || b.includes(a))
+    }
+
+    /**
+     * Non-Latin names cannot be compared with the English canonical sorting.
+     * A complete cache or detail-page discovery must handle these instead.
+     */
+    canUseEntityIndexOrder(keyword) {
+        return /^[\x00-\x7F]+$/.test(String(keyword || "").trim())
     }
 
     /**
@@ -1089,6 +1202,7 @@ class HentaiPaw extends ComicSource {
                 label: "Search Type",
                 options: [
                     "articles-Articles",
+                    "entities-Entities",
                     "characters-Characters",
                     "parodies-Parodies",
                     "artists-Artists",
@@ -1119,7 +1233,7 @@ class HentaiPaw extends ComicSource {
             mode = opts[1] || "articles"
             sort = oldSort
         }
-        if (!["articles", "characters", "parodies", "artists", "tags", "groups"].includes(mode)) {
+        if (!["articles", "entities", "characters", "parodies", "artists", "tags", "groups"].includes(mode)) {
             mode = "articles"
         }
         sort = sort === "popular" ? "popular" : "new"
@@ -1153,8 +1267,33 @@ class HentaiPaw extends ComicSource {
         if (query.id !== "" && query.type === "auto" && mode === "articles") {
             throw this.translate("Entity namespace required")
         }
+        if (next) {
+            let cursor
+            try {
+                cursor = JSON.parse(next)
+            } catch (e) {
+                throw this.translate("Invalid search cursor")
+            }
+            if (cursor && cursor.v === 2) {
+                if (cursor.keyword !== String(keyword) || cursor.mode !== mode || cursor.sort !== sort
+                    || !Number.isInteger(cursor.fallbackPage) || cursor.fallbackPage < 1
+                    || !Number.isInteger(cursor.maxPage) || cursor.fallbackPage > cursor.maxPage) {
+                    throw this.translate("Invalid search cursor")
+                }
+                const result = await this.loadList(`/articles/search?keyword=${encodeURIComponent(query.name)}&page=${cursor.fallbackPage}${sort === "popular" ? "&type=popular" : ""}`)
+                const page = cursor.fallbackPage + 1
+                return {
+                    comics: result.comics,
+                    next: page <= cursor.maxPage ? JSON.stringify({
+                        v: 2, keyword: String(keyword), mode: mode, sort: sort,
+                        fallbackPage: page, maxPage: cursor.maxPage,
+                    }) : null,
+                }
+            }
+        }
         const state = next ? this.decodeSearchCursor(next, keyword, mode, sort) : null
         let entities = state ? state.entities : []
+        let titleSearch = null
         if (!state) {
             if (query.id !== "") {
                 const type = query.type !== "auto" ? query.type : mode
@@ -1163,10 +1302,38 @@ class HentaiPaw extends ComicSource {
                 if (!query.name) {
                     throw this.translate("Entity name required")
                 }
-                entities = await this.resolveEntity(mode === "articles" ? "auto" : mode, query.name)
+                const searchType = mode === "articles" || mode === "entities" ? "auto" : mode
+                entities = this.findEntityMatches(searchType, query.name)
+                if (entities.length === 0) {
+                    const hint = HentaiPaw.entityAliasHints[String(query.name).trim()]
+                    if (hint && hint.name !== query.name && (searchType === "auto" || searchType === hint.type)) {
+                        const hintedSearch = this.parsePage(await this.get(`/articles/search?keyword=${encodeURIComponent(hint.name)}&page=1${sort === "popular" ? "&type=popular" : ""}`))
+                        entities = await this.discoverEntitiesFromArticles(hint.type, hint.name, hintedSearch, true)
+                        if (entities.length > 0) {
+                            for (const entity of entities) {
+                                this.learnEntityAlias(entity.type, entity.id, query.name)
+                            }
+                        }
+                    }
+                }
+                if (entities.length === 0) {
+                    titleSearch = this.parsePage(await this.get(`/articles/search?keyword=${encodeURIComponent(query.name)}&page=1${sort === "popular" ? "&type=popular" : ""}`))
+                    entities = await this.resolveEntity(searchType, query.name, titleSearch)
+                }
             }
             if (entities.length === 0) {
-                throw this.translate("Entity not found")
+                // Always finish with useful results. An entity name can be a
+                // localized spelling that is absent from every public index.
+                const fallback = titleSearch ? {
+                    comics: this.parseArticles(titleSearch), maxPage: titleSearch.maxPage,
+                } : await this.loadList(`/articles/search?keyword=${encodeURIComponent(query.name)}&page=1${sort === "popular" ? "&type=popular" : ""}`)
+                return {
+                    comics: fallback.comics,
+                    next: fallback.maxPage > 1 ? JSON.stringify({
+                        v: 2, keyword: String(keyword), mode: mode, sort: sort,
+                        fallbackPage: 2, maxPage: fallback.maxPage,
+                    }) : null,
+                }
             }
             entities = entities.map((entity) => ({
                 id: String(entity.id), name: entity.name, type: entity.type,
@@ -1461,6 +1628,7 @@ class HentaiPaw extends ComicSource {
             "Failed to load images": "加载图片失败",
             "Search Type": "搜索类型",
             "Articles": "作品",
+            "Entities": "自动实体",
             "Characters": "角色",
             "Parodies": "原作",
             "Artists": "作者",
@@ -1518,6 +1686,7 @@ class HentaiPaw extends ComicSource {
             "Failed to load images": "載入圖片失敗",
             "Search Type": "搜尋類型",
             "Articles": "作品",
+            "Entities": "自動實體",
             "Characters": "角色",
             "Parodies": "原作",
             "Artists": "作者",

@@ -134,6 +134,7 @@ return async function (hasPages, live) {
     suite.runUnit(source)
     await suite.runSearchMock(source)
     await suite.runIndexBuilderMock(source)
+    await suite.runLocalizedEntityMock(source)
     if (hasPages) {
         await suite.runOffline(source, (name) => __readPage(name), (name) => __hasPage(name) === 1)
     }

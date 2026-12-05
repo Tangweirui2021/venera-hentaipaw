@@ -129,6 +129,7 @@ function createSuite() {
             ["$", "nav", null, { "aria-label": "pagination", children: ["$", "a", null, { href: "/x?page=" + last }] }],
         ] }])}`
         const pages = {
+            "/articles/search?keyword=aether&page=1": listPage(100, 30, 2),
             "/characters?page=1": entityPage([{ id: "88", name: "aether", type: "characters" }], 3),
             "/characters/88?page=1": listPage(100, 30, 2),
             "/characters/88?page=2": listPage(200, 10, 2),
@@ -147,15 +148,15 @@ function createSuite() {
             same(first.comics.length, 30, "entity first page uses entity list")
             same(first.comics[0].id, "100", "entity article ID")
             check(first.next !== null, "entity cursor is returned")
-            same(requests.join(","), "/characters?page=1,/characters/88?page=1", "one index lookup and one article page")
+            same(requests.join(","), "/articles/search?keyword=aether&page=1,/characters?page=1,/characters/88?page=1", "fallback, one index lookup and one article page")
             const second = await source.search.loadNext("aether", ["characters", "new"], first.next)
             same(second.comics.length, 10, "entity second page")
             same(second.comics[0].id, "200", "entity second page article ID")
             same(second.next, null, "entity last page cursor")
-            same(requests.length, 3, "pagination does not rescan index")
+            same(requests.length, 4, "pagination does not rescan index")
             const cached = await source.search.loadNext("AETHER", ["characters", "popular"], null)
             same(cached.comics[0].id, "300", "popular entity search")
-            same(requests.length, 4, "cached entity match avoids index request")
+            same(requests.length, 5, "cached entity match avoids index request")
             const plain = await source.search.loadNext("comedy", ["articles", "new"], null)
             same(plain.comics[0].id, "400", "ordinary article search")
             same(plain.next, "2", "plain search numeric cursor")
@@ -169,23 +170,22 @@ function createSuite() {
                 invalid = true
             }
             check(invalid, "invalid entity cursor is rejected")
-            let missing = false
-            try {
-                await source.search.loadNext("no such entity", ["characters", "new"], null)
-            } catch (e) {
-                missing = true
-            }
-            check(missing, "unknown entity reports an error")
+            same(source.canUseEntityIndexOrder("乱馬"), false, "CJK name does not use English index ordering")
+            same(source.canUseEntityIndexOrder("aether"), true, "Latin name uses index ordering")
+            pages["/articles/search?keyword=no%20such%20entity&page=1"] = listPage(800, 0, 1)
+            pages["/characters?page=2"] = entityPage([{ id: "98", name: "beta", type: "characters" }], 3)
+            pages["/characters?page=3"] = entityPage([{ id: "97", name: "zeta", type: "characters" }], 3)
+            const missing = await source.search.loadNext("no such entity", ["characters", "new"], null)
+            same(missing.comics.length, 0, "unknown entity falls back to title results")
+            same(missing.next, null, "single-page title fallback ends")
 
             // The first lookup cached page one, so a later name resumes at the
             // second unread page instead of starting over.
-            pages["/characters?page=2"] = entityPage([
-                { id: "99", name: "zeta", type: "characters" },
-            ], 2)
-            pages["/characters/99?page=1"] = listPage(600, 30, 1)
+            pages["/articles/search?keyword=zeta&page=1"] = listPage(600, 30, 1)
+            pages["/characters/97?page=1"] = listPage(600, 30, 1)
             const resumed = await source.search.loadNext("zeta", ["characters", "new"], null)
             same(resumed.comics[0].id, "600", "later entity lookup")
-            same(requests[requests.length - 2], "/characters?page=2", "index scan resumes from checkpoint")
+            same(requests[requests.length - 1], "/characters/97?page=1", "later lookup reuses completed index")
             same(source.readEntitySearchIndex("characters").complete, true, "index marked complete only at last page")
             const beforeCachedLookup = requests.length
             const cachedComplete = await source.search.loadNext("zeta", ["characters", "new"], null)
@@ -214,6 +214,41 @@ function createSuite() {
             const oldEntity = await source.loadSearch("aether", ["characters", "new"], 1, null)
             same(oldEntity.comics.length, 30, "legacy entity page one")
             same(oldEntity.maxPage, 2, "legacy entity has next page")
+        } finally {
+            source.get = oldGet
+            source._entitySearchIndexes = oldIndexes
+        }
+    }
+
+    async function runLocalizedEntityMock(source) {
+        log("[unit: localized entity]")
+        const oldGet = source.get
+        const oldIndexes = source._entitySearchIndexes
+        const paths = []
+        const raw = (id) => ({ id: id, attributes: { title: "Ranma 1 2", thumbnail: id + "/cover.webp", language_id: 3 } })
+        const titlePage = `1:${JSON.stringify(["$", "div", null, { articles: [raw(1), raw(2)] }])}`
+        const detailPage = `1:${JSON.stringify(["$", "div", null, { id: "article-details", children: [
+            ["$", "h1", null, { children: "Ranma 1 2" }],
+            ["$", "div", null, { id: "article-tag-information", children: [
+                ["$", "a", null, { href: "/parodies/3072", children: "乱马½" }],
+            ] }],
+        ] }])}`
+        const listPage = `1:${JSON.stringify(["$", "div", null, { articles: [raw(42)] }])}`
+        source._entitySearchIndexes = {}
+        source.get = async (path) => {
+            paths.push(path)
+            if (path === "/articles/search?keyword=ranma%2012&page=1") return titlePage
+            if (path === "/articles/1") return detailPage
+            if (path === "/parodies/3072?page=1") return listPage
+            throw "Unexpected localized entity path: " + path
+        }
+        try {
+            const result = await source.search.loadNext("乱馬", ["entities", "new"], null)
+            same(result.comics.length, 1, "localized entity resolves to complete entity list")
+            same(result.comics[0].id, "42", "localized entity article")
+            same(paths.length, 3, "localized alias resolves with three requests")
+            check(paths.every((path) => !/^\/(characters|parodies|tags)\?page=/.test(path)), "localized alias never scans an index")
+            same(source.entityIndex["parodies:乱馬"], "parodies/3072", "localized alias is learned")
         } finally {
             source.get = oldGet
             source._entitySearchIndexes = oldIndexes
@@ -557,6 +592,7 @@ function createSuite() {
         runUnit: runUnit,
         runSearchMock: runSearchMock,
         runIndexBuilderMock: runIndexBuilderMock,
+        runLocalizedEntityMock: runLocalizedEntityMock,
         runLive: runLive,
     }
 }
