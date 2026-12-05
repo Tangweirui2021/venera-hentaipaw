@@ -81,6 +81,229 @@ function createSuite() {
         }
     }
 
+    /** Network-independent tests for entity search and cursor handling. */
+    function runUnit(source) {
+        log("[unit: entity search]")
+        const parsed = source.parseEntityKeyword("角色: Aether")
+        same(parsed.type, "characters", "Chinese entity namespace")
+        same(parsed.name, "Aether", "entity name")
+        same(source.parseEntityKeyword("character:#88").id, "88", "explicit entity id")
+        same(source.parseEntityKeyword("unknown:value").type, "", "invalid namespace")
+        same(source.entityNameKey("  A   B "), "a b", "name normalization")
+        same(source.entityNameCompare("ai-chan", "aika") < 0, true, "canonical name sorting")
+
+        const index = { items: [], aliases: [] }
+        source.mergeEntitySearchIndex(index, [
+            { id: "2", name: "本地名", canonicalName: "canonical" },
+            { id: "1", name: "a" },
+            { id: "2", name: "duplicate" },
+        ], [{ id: "2", name: "另一个名字" }])
+        same(index.items.length, 2, "entity IDs are deduplicated")
+        same(index.items[0].id, "1", "canonical sort")
+        same(index.aliases.length, 1, "aliases are stored")
+
+        // Avoid loadData/saveData in this test: the host test shim is already
+        // covered by the persistence tests below.
+        source._entitySearchIndexes.characters = index
+        const matches = source.findEntityMatches("characters", "CANONICAL")
+        same(matches.length, 1, "canonical English alias match")
+        same(matches[0].id, "2", "matched entity ID")
+        same(source.findEntityMatches("characters", "另一个名字").length, 1, "learned alias match")
+    }
+
+    async function runSearchMock(source) {
+        log("[unit: entity cursors]")
+        const oldGet = source.get
+        const oldIndexes = source._entitySearchIndexes
+        const requests = []
+        const articles = (start, count) => Array.from({ length: count }, (_, i) => ({
+            id: start + i,
+            attributes: { title: "x", thumbnail: "x/cover.webp", language_id: 3 },
+        }))
+        const listPage = (start, count, last) => `1:${JSON.stringify(["$", "div", null, {
+            articles: articles(start, count),
+            children: ["$", "nav", null, { "aria-label": "pagination", children: ["$", "a", null, { href: "/x?page=" + last }] }],
+        }])}`
+        const entityPage = (items, last) => `1:${JSON.stringify(["$", "div", null, { children: [
+            items.map((item) => ["$", "a", item.canonicalName || item.name, { href: "/" + item.type + "/" + item.id, title: item.name }]),
+            ["$", "nav", null, { "aria-label": "pagination", children: ["$", "a", null, { href: "/x?page=" + last }] }],
+        ] }])}`
+        const pages = {
+            "/characters?page=1": entityPage([{ id: "88", name: "aether", type: "characters" }], 3),
+            "/characters/88?page=1": listPage(100, 30, 2),
+            "/characters/88?page=2": listPage(200, 10, 2),
+            "/characters/88?page=1&type=popular": listPage(300, 30, 1),
+            "/articles/search?keyword=comedy&page=1": listPage(400, 30, 2),
+            "/articles/search?keyword=comedy&page=2": listPage(500, 2, 2),
+        }
+        source._entitySearchIndexes = {}
+        source.get = async (path) => {
+            requests.push(path)
+            if (!(path in pages)) throw "Unexpected mock path: " + path
+            return pages[path]
+        }
+        try {
+            const first = await source.search.loadNext("aether", ["characters", "new"], null)
+            same(first.comics.length, 30, "entity first page uses entity list")
+            same(first.comics[0].id, "100", "entity article ID")
+            check(first.next !== null, "entity cursor is returned")
+            same(requests.join(","), "/characters?page=1,/characters/88?page=1", "one index lookup and one article page")
+            const second = await source.search.loadNext("aether", ["characters", "new"], first.next)
+            same(second.comics.length, 10, "entity second page")
+            same(second.comics[0].id, "200", "entity second page article ID")
+            same(second.next, null, "entity last page cursor")
+            same(requests.length, 3, "pagination does not rescan index")
+            const cached = await source.search.loadNext("AETHER", ["characters", "popular"], null)
+            same(cached.comics[0].id, "300", "popular entity search")
+            same(requests.length, 4, "cached entity match avoids index request")
+            const plain = await source.search.loadNext("comedy", ["articles", "new"], null)
+            same(plain.comics[0].id, "400", "ordinary article search")
+            same(plain.next, "2", "plain search numeric cursor")
+            const plain2 = await source.search.loadNext("comedy", ["articles", "new"], plain.next)
+            same(plain2.comics[0].id, "500", "plain search next page")
+            same(plain2.next, null, "plain search last page")
+            let invalid = false
+            try {
+                await source.search.loadNext("aether", ["characters", "new"], '{"v":1}')
+            } catch (e) {
+                invalid = true
+            }
+            check(invalid, "invalid entity cursor is rejected")
+            let missing = false
+            try {
+                await source.search.loadNext("no such entity", ["characters", "new"], null)
+            } catch (e) {
+                missing = true
+            }
+            check(missing, "unknown entity reports an error")
+
+            // The first lookup cached page one, so a later name resumes at the
+            // second unread page instead of starting over.
+            pages["/characters?page=2"] = entityPage([
+                { id: "99", name: "zeta", type: "characters" },
+            ], 2)
+            pages["/characters/99?page=1"] = listPage(600, 30, 1)
+            const resumed = await source.search.loadNext("zeta", ["characters", "new"], null)
+            same(resumed.comics[0].id, "600", "later entity lookup")
+            same(requests[requests.length - 2], "/characters?page=2", "index scan resumes from checkpoint")
+            same(source.readEntitySearchIndex("characters").complete, true, "index marked complete only at last page")
+            const beforeCachedLookup = requests.length
+            const cachedComplete = await source.search.loadNext("zeta", ["characters", "new"], null)
+            same(cachedComplete.comics.length, 30, "complete index cached lookup")
+            same(requests.length - beforeCachedLookup, 1, "complete index needs no lookup request")
+
+            const byId = await source.search.loadNext("角色:#88", ["articles", "new"], null)
+            same(byId.comics[0].id, "100", "explicit entity ID bypasses lookup")
+            // Same-name IDs are separate entities and must not be discarded.
+            pages["/characters/88?page=1"] = listPage(100, 30, 1)
+            pages["/characters/99?page=1"] = listPage(600, 30, 1)
+            const duplicate = await source.search.loadNext("aether", ["characters", "new"], null)
+            source._entitySearchIndexes.characters.items.push({ id: "100", name: "aether", canonicalName: "aether" })
+            pages["/characters/100?page=1"] = listPage(700, 10, 1)
+            const merged = await source.search.loadNext("aether", ["characters", "new"], null)
+            same(merged.comics.length, 30, "first same-name batch is full")
+            check(merged.next !== null, "second same-name entity is retained in cursor")
+            const mergedRest = await source.search.loadNext("aether", ["characters", "new"], merged.next)
+            same(mergedRest.comics.length, 10, "second same-name entity is returned")
+            same(mergedRest.next, null, "merged same-name searches terminate")
+            source._entitySearchIndexes.characters.items = source._entitySearchIndexes.characters.items.filter((item) => item.id !== "100")
+            pages["/characters/88?page=1"] = listPage(100, 30, 2)
+
+            const oldFirst = await source.loadSearch("comedy", ["new"], 1, null)
+            same(oldFirst.comics[0].id, "400", "legacy search options remain supported")
+            const oldEntity = await source.loadSearch("aether", ["characters", "new"], 1, null)
+            same(oldEntity.comics.length, 30, "legacy entity page one")
+            same(oldEntity.maxPage, 2, "legacy entity has next page")
+        } finally {
+            source.get = oldGet
+            source._entitySearchIndexes = oldIndexes
+        }
+    }
+
+    async function runIndexBuilderMock(source) {
+        log("[unit: index builder]")
+        const oldGet = source.get
+        const oldIndexes = source._entitySearchIndexes
+        const oldLoad = source.loadData
+        const oldSave = source.saveData
+        const oldDelete = source.deleteData
+        const temporaryStore = {}
+        source.loadData = (key) => temporaryStore[key]
+        source.saveData = (key, value) => { temporaryStore[key] = JSON.parse(JSON.stringify(value)) }
+        source.deleteData = (key) => { delete temporaryStore[key] }
+        const requests = []
+        const entityPage = (type, items, last) => `1:${JSON.stringify(["$", "div", null, { children: [
+            items.map((item) => ["$", "a", item.name, { href: "/" + type + "/" + item.id, title: item.name }]),
+            ["$", "nav", null, { "aria-label": "pagination", children: ["$", "a", null, { href: "/x?page=" + last }] }],
+        ] }])}`
+        const pages = {
+            "/characters?page=1": entityPage("characters", [{ id: "1", name: "a" }], 2),
+            "/characters?page=2": entityPage("characters", [{ id: "2", name: "b" }], 2),
+        }
+        source._entitySearchIndexes = { characters: null }
+        source.get = async (path) => {
+            requests.push(path)
+            return "not an entity index"
+        }
+        try {
+            let failed = false
+            try {
+                await source.buildEntitySearchIndex("characters")
+            } catch (e) {
+                failed = true
+            }
+            check(failed, "invalid index page fails explicitly")
+            source.get = async (path) => {
+                requests.push(path)
+                if (!(path in pages)) throw "Unexpected mock path: " + path
+                return pages[path]
+            }
+            const built = await source.buildEntitySearchIndex("characters")
+            same(built.items.length, 2, "index builder loads all pages")
+            same(built.complete, true, "completed full index")
+            const count = requests.length
+            await source.buildEntitySearchIndex("characters")
+            same(requests.length, count, "complete full index is reused")
+            // Force a failed rebuild after page one, then resume from page two.
+            let allowSecondPage = false
+            source.get = async (path) => {
+                if (path.endsWith("page=2") && !allowSecondPage) throw "simulated interruption"
+                return pages[path]
+            }
+            let interrupted = false
+            try {
+                await source.buildEntitySearchIndex("characters", true)
+            } catch (e) {
+                interrupted = true
+            }
+            check(interrupted, "index builder propagates interruption")
+            same(source.loadData("entitySearchIndex:characters").items.length, 2, "old index survives failed refresh")
+            allowSecondPage = true
+            const resumeRequests = []
+            source.get = async (path) => {
+                resumeRequests.push(path)
+                return pages[path]
+            }
+            const resumedBuild = await source.buildEntitySearchIndex("characters", true)
+            same(resumeRequests.join(","), "/characters?page=2", "refresh resumes from saved checkpoint")
+            same(resumedBuild.items.length, 2, "interrupted refresh resumes")
+            same(resumedBuild.complete, true, "resumed refresh completes")
+
+            const concurrent = await Promise.all([
+                source.buildEntitySearchIndex("characters", true),
+                source.buildEntitySearchIndex("characters", true),
+            ])
+            same(concurrent[0], concurrent[1], "concurrent builders share a task")
+            same(concurrent[0].items.length, 2, "rebuilt index")
+        } finally {
+            source.get = oldGet
+            source._entitySearchIndexes = oldIndexes
+            source.loadData = oldLoad
+            source.saveData = oldSave
+            source.deleteData = oldDelete
+        }
+    }
+
     async function runOfflinePages(source, readPage, has) {
         const file = (map) => {
             source.get = (urlPath) => {
@@ -167,6 +390,20 @@ function createSuite() {
         }
     }
 
+    /** Page-number wrapper around the cursor API used by the app. */
+    async function searchPage(source, keyword, options, page) {
+        let next = null
+        let result = null
+        for (let i = 1; i <= page; i++) {
+            result = await source.search.loadNext(keyword, options, next)
+            next = result.next
+            if (!next && i < page) {
+                return { comics: [], maxPage: i }
+            }
+        }
+        return { comics: result.comics, maxPage: next ? page + 1 : page }
+    }
+
     async function runLive(source, fetchUrl, requestCount) {
         let list
 
@@ -184,10 +421,22 @@ function createSuite() {
         checkComics(second.data[0], 20)
 
         log("[search]")
-        list = await source.search.load("comedy", ["popular"], 1)
+        list = await searchPage(source, "comedy", ["articles", "popular"], 1)
         checkList(list, 1, 1)
-        list = await source.search.load("comedy", ["new"], 1)
+        list = await searchPage(source, "comedy", ["articles", "new"], 1)
         checkList(list, 1, 1)
+
+        log("[entity search]")
+        // Title search returns only a subset of this character's articles.
+        const character = await source.search.loadNext("aether", ["characters", "new"], null)
+        checkList(character, 30, 2)
+        check(character.next !== null, "character search has another page")
+        const characterSecond = await source.search.loadNext("aether", ["characters", "new"], character.next)
+        checkComics(characterSecond.comics, 1)
+        const characterCached = await source.search.loadNext("AETHER", ["characters", "popular"], null)
+        checkComics(characterCached.comics, 1)
+        const explicitId = await source.search.loadNext("角色:#88", ["articles", "new"], null)
+        checkComics(explicitId.comics, 1)
 
         log("[ranking]")
         for (const option of ["daily", "weekly", "monthly", "all_time"]) {
@@ -305,6 +554,9 @@ function createSuite() {
         check: check,
         same: same,
         runOffline: runOffline,
+        runUnit: runUnit,
+        runSearchMock: runSearchMock,
+        runIndexBuilderMock: runIndexBuilderMock,
         runLive: runLive,
     }
 }

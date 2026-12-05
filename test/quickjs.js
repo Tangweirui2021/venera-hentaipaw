@@ -131,6 +131,9 @@ return async function (hasPages, live) {
     const source = new HentaiPaw()
     const suite = createSuite()
     suite.setLog((message) => sendMessage({ method: "console", text: message }))
+    suite.runUnit(source)
+    await suite.runSearchMock(source)
+    await suite.runIndexBuilderMock(source)
     if (hasPages) {
         await suite.runOffline(source, (name) => __readPage(name), (name) => __hasPage(name) === 1)
     }

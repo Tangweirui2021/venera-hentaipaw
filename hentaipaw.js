@@ -25,7 +25,7 @@ class HentaiPaw extends ComicSource {
 
     key = "hentaipaw"
 
-    version = "1.0.0"
+    version = "1.1.0"
 
     minAppVersion = "1.6.0"
 
@@ -104,6 +104,15 @@ class HentaiPaw extends ComicSource {
 
     /// `type:name` -> `type/id` of the entities of opened comics, used by onClickTag
     entityIndex = {}
+
+    /// Full alphabetical entity indexes, persisted one type at a time.
+    /// Searching an entity is different from searching article titles: the
+    /// latter does not return all articles associated with that entity.
+    entitySearchIndexKey = "entitySearchIndex:"
+
+    _entitySearchIndexes = {}
+
+    _entitySearchTasks = {}
 
     _queue = Promise.resolve()
 
@@ -464,12 +473,320 @@ class HentaiPaw extends ComicSource {
             ids.add(id)
             // names in the data of the site may end with a line break
             const title = this.prop(link, "title").trim()
-            items.push({
+            const item = {
                 id: id,
                 name: title || this.textOf(link[3].children).trim(),
-            })
+            }
+            // React keys of index links contain the canonical English name;
+            // the visible text can be a Chinese/Japanese localization.
+            if (typeof link[2] === "string" && link[2].trim() && link[2].trim() !== item.name) {
+                item.canonicalName = link[2].trim()
+            }
+            items.push(item)
         }
         return items
+    }
+
+    // ------------------------------------------------------- entity search
+
+    /** The server sorts canonical English names, ignoring spaces/hyphens. */
+    entityNameCompare(a, b) {
+        a = String(a).toLocaleLowerCase().replace(/[\s-]/g, "")
+        b = String(b).toLocaleLowerCase().replace(/[\s-]/g, "")
+        return a < b ? -1 : a > b ? 1 : 0
+    }
+
+    entityNameKey(name) {
+        return String(name || "").trim().replace(/\s+/g, " ").toLocaleLowerCase()
+    }
+
+    /** `loadData` can be expensive for 10k+ entries, so read each type once. */
+    readEntitySearchIndex(type) {
+        if (!HentaiPaw.indexTypes.includes(type)) {
+            return null
+        }
+        if (!(type in this._entitySearchIndexes)) {
+            const data = this.loadData(this.entitySearchIndexKey + type)
+            this._entitySearchIndexes[type] = data !== null && typeof data === "object" ? data : null
+        }
+        return this._entitySearchIndexes[type]
+    }
+
+    saveEntitySearchIndex(type, data) {
+        this._entitySearchIndexes[type] = data
+        this.saveData(this.entitySearchIndexKey + type, data)
+    }
+
+    /** Merge pages and aliases without duplicating entities. */
+    mergeEntitySearchIndex(index, items, aliases = []) {
+        const known = new Set()
+        const merged = []
+        for (const item of (index.items || []).concat(items || [])) {
+            if (!item || !/^\d+$/.test(String(item.id)) || !String(item.name || "").trim()) {
+                continue
+            }
+            const id = String(item.id)
+            if (!known.has(id)) {
+                known.add(id)
+                const name = String(item.name).trim()
+                const mergedItem = { id: id, name: name }
+                if (typeof item.canonicalName === "string" && item.canonicalName.trim()
+                    && this.entityNameKey(item.canonicalName) !== this.entityNameKey(name)) {
+                    mergedItem.canonicalName = item.canonicalName.trim()
+                }
+                merged.push(mergedItem)
+            }
+        }
+        merged.sort((a, b) => this.entityNameCompare(a.canonicalName || a.name, b.canonicalName || b.name))
+        index.items = merged
+        const aliasKeys = new Set()
+        index.aliases = (index.aliases || []).concat(aliases || []).filter((item) => {
+            if (!item || !/^\d+$/.test(String(item.id)) || !String(item.name || "").trim()) {
+                return false
+            }
+            const key = item.id + ":" + this.entityNameKey(item.name)
+            if (aliasKeys.has(key)) {
+                return false
+            }
+            aliasKeys.add(key)
+            item.id = String(item.id)
+            item.name = String(item.name).trim()
+            return true
+        })
+        return index
+    }
+
+    /** Detail pages expose extra language names; retain them as aliases. */
+    learnEntityAlias(type, id, name) {
+        if (!HentaiPaw.indexTypes.includes(type) || !String(name || "").trim()) {
+            return
+        }
+        id = String(id)
+        name = String(name).trim()
+        this.entityIndex[`${type}:${name}`] = `${type}/${id}`
+        this.entityIndex[`${type}:${this.entityNameKey(name)}`] = `${type}/${id}`
+        const index = this.readEntitySearchIndex(type)
+        if (!index || !Array.isArray(index.items) || !Array.isArray(index.aliases)) {
+            return
+        }
+        if (!index.aliases.some((item) => item.id === id && this.entityNameKey(item.name) === this.entityNameKey(name))) {
+            this.mergeEntitySearchIndex(index, [], [{ id: id, name: name }])
+            this.saveEntitySearchIndex(type, index)
+        }
+    }
+
+    /**
+     * Explicit full-index build/refresh. Search itself only downloads pages up
+     * to the requested name, so this expensive task is never run at startup.
+     * A refresh uses a separate key until it has finished successfully; each
+     * completed page is a resume checkpoint.
+     */
+    async buildEntitySearchIndex(type, force = false) {
+        if (!HentaiPaw.indexTypes.includes(type)) {
+            throw "Invalid entity type"
+        }
+        if (this._entitySearchTasks[type]) {
+            return this._entitySearchTasks[type]
+        }
+        const task = (async () => {
+            const key = this.entitySearchIndexKey + type
+            const buildKey = key + ":building"
+            const cached = this.readEntitySearchIndex(type)
+            if (!force && cached && cached.complete && Array.isArray(cached.items)) {
+                return cached
+            }
+            let index = this.loadData(buildKey)
+            if (!index || !Array.isArray(index.items) || !Array.isArray(index.aliases)) {
+                index = {
+                    items: [], aliases: cached && cached.aliases || [],
+                    nextPage: 1, maxPage: 1, complete: false,
+                }
+            }
+            while (index.nextPage <= index.maxPage) {
+                const number = index.nextPage
+                const body = await this.get(`/${type}?page=${number}`)
+                const page = this.parsePage(body)
+                const items = this.parseEntityIndex(body, type)
+                if (number === 1 && items.length === 0) {
+                    throw `Failed to load the ${type} index`
+                }
+                this.mergeEntitySearchIndex(index, items)
+                index.maxPage = page.maxPage
+                index.nextPage = number + 1
+                // Persist every page: index pages are large, but this task is
+                // infrequent and losing even one page needlessly re-requests it.
+                this.saveData(buildKey, index)
+            }
+            index.complete = true
+            index.updateTime = Date.now()
+            this.saveEntitySearchIndex(type, index)
+            this.deleteData(buildKey)
+            return index
+        })()
+        this._entitySearchTasks[type] = task
+        try {
+            return await task
+        } finally {
+            delete this._entitySearchTasks[type]
+        }
+    }
+
+    async updateEntitySearchIndexes(force = false) {
+        const result = {}
+        const failed = []
+        for (const type of HentaiPaw.indexTypes) {
+            try {
+                result[type] = await this.buildEntitySearchIndex(type, force)
+            } catch (e) {
+                failed.push(type)
+                console.log(`HentaiPaw: failed to index ${type}: ${e}`)
+            }
+        }
+        if (failed.length > 0) {
+            throw "Failed to index entities: " + failed.join(", ")
+        }
+        return result
+    }
+
+    /** Exact matches from canonical names and learned aliases. */
+    findEntityMatches(type, keyword) {
+        const key = this.entityNameKey(keyword)
+        const result = []
+        const ids = new Set()
+        const add = (entity, entityType) => {
+            if (!entity || (this.entityNameKey(entity.name) !== key
+                && this.entityNameKey(entity.canonicalName) !== key) || ids.has(String(entity.id))) {
+                return
+            }
+            ids.add(String(entity.id))
+            result.push({ id: String(entity.id), name: String(entity.name).trim(), type: entityType })
+        }
+        for (const candidate of HentaiPaw.indexTypes) {
+            if (type !== "auto" && type !== candidate) {
+                continue
+            }
+            const index = this.readEntitySearchIndex(candidate)
+            if (index) {
+                for (const item of (index.items || []).concat(index.aliases || [])) {
+                    add(item, candidate)
+                }
+            }
+        }
+        return result
+    }
+
+    /**
+     * Read alphabetical index pages and stop as soon as the target has passed.
+     * If an index is already complete, all matches are known without a request.
+     */
+    async readEntityIndexPages(type, keyword) {
+        const cached = this.readEntitySearchIndex(type)
+        if (cached && cached.complete && Array.isArray(cached.items)) {
+            return {
+                items: [], matches: this.findEntityMatches(type, keyword),
+                nextPage: cached.maxPage + 1, maxPage: cached.maxPage, complete: true,
+            }
+        }
+        const target = String(keyword || "").trim()
+        const targetKey = this.entityNameKey(target)
+        const matches = []
+        const items = []
+        // Cached aliases may match a name whose canonical position is earlier
+        // than the scan checkpoint; in that case resolveEntity has returned.
+        let number = Math.max(1, cached && cached.nextPage || 1)
+        // A previous early match may have stopped after the canonical position
+        // of this name. Cached aliases are checked first; if there is no hit,
+        // restart before the checkpoint rather than silently skipping a range.
+        const scannedItems = cached && Array.isArray(cached.items) ? cached.items : []
+        let scanBoundary = cached && cached.scanBoundary
+        if (!scanBoundary && scannedItems.length > 0) {
+            const last = scannedItems[scannedItems.length - 1]
+            scanBoundary = last.canonicalName || last.name
+        }
+        if (number > 1 && (!scanBoundary || this.entityNameCompare(scanBoundary, target) > 0)) {
+            number = 1
+        }
+        let maxPage = Math.max(1, cached && cached.maxPage || 1)
+        let complete = false
+        while (number <= maxPage) {
+            const body = await this.get(`/${type}?page=${number}`)
+            const page = this.parsePage(body)
+            const pageItems = this.parseEntityIndex(body, type)
+            if (number === 1 && pageItems.length === 0) {
+                throw `Failed to load the ${type} index`
+            }
+            maxPage = page.maxPage
+            items.push(...pageItems)
+            matches.push(...pageItems.filter((item) => this.entityNameKey(item.name) === targetKey
+                || this.entityNameKey(item.canonicalName) === targetKey))
+            const last = pageItems[pageItems.length - 1]
+            scanBoundary = last ? (last.canonicalName || last.name) : scanBoundary
+            if (matches.length > 0 || (last && this.entityNameCompare(scanBoundary, target) > 0)) {
+                break
+            }
+            number++
+        }
+        complete = number >= maxPage
+        return {
+            items: items,
+            matches: matches.map((item) => ({ ...item, type: type })),
+            nextPage: number + 1, maxPage: maxPage, complete: complete,
+            scanBoundary: scanBoundary,
+        }
+    }
+
+    /** Resolve an exact entity name, persisting all newly scanned pages. */
+    async resolveEntity(type, keyword) {
+        const cached = this.findEntityMatches(type, keyword)
+        if (cached.length > 0) {
+            return cached
+        }
+        if (type === "auto") {
+            for (const candidate of HentaiPaw.indexTypes) {
+                const matches = await this.resolveEntity(candidate, keyword)
+                if (matches.length > 0) {
+                    return matches
+                }
+            }
+            return []
+        }
+        const result = await this.readEntityIndexPages(type, keyword)
+        const old = this.readEntitySearchIndex(type)
+        const index = old && Array.isArray(old.items) ? old : {
+            items: [], aliases: [], nextPage: 1, maxPage: 1, complete: false,
+        }
+        this.mergeEntitySearchIndex(index, result.items)
+        index.nextPage = Math.max(index.nextPage || 1, result.nextPage)
+        index.maxPage = result.maxPage
+        index.complete = Boolean(result.complete)
+        index.scanBoundary = result.scanBoundary
+        index.updateTime = Date.now()
+        this.saveEntitySearchIndex(type, index)
+        return result.matches
+    }
+
+    /**
+     * Parse `character:name`, `原作:name`, etc. `character:id:88` and
+     * `character:#88` bypass name lookup. Without a prefix all types are tried.
+     */
+    parseEntityKeyword(keyword) {
+        const text = String(keyword || "").trim()
+        const match = text.match(/^([a-zA-Z\u3400-\u9fff]+)\s*[:：]\s*(.+)$/)
+        const aliases = {
+            tag: "tags", tags: "tags", artist: "artists", artists: "artists",
+            parody: "parodies", parodies: "parodies", character: "characters",
+            characters: "characters", group: "groups", groups: "groups",
+            "标签": "tags", "作者": "artists", "原作": "parodies",
+            "角色": "characters", "团队": "groups",
+        }
+        let type = "auto"
+        let name = text
+        if (match) {
+            type = aliases[match[1].toLocaleLowerCase()] || ""
+            name = match[2].trim()
+        }
+        const id = name.match(/^(?:#|id\s*[:：]\s*)(\d+)$/i)
+        return { type: type, name: id ? "" : name, id: id ? id[1] : "" }
     }
 
     // ---------------------------------------------------------------- comics
@@ -756,27 +1073,158 @@ class HentaiPaw extends ComicSource {
 
     /// search related
     search = {
+        // Only loadNext is defined: Venera prefers load when both exist, but
+        // a cursor is required to retain resolved entities between pages.
         /**
-         * load search result
-         * @param keyword {string}
-         * @param options {(string | null)[]} - options from optionList
-         * @param page {number}
-         * @returns {Promise<{comics: Comic[], maxPage: number}>}
+         * @param next {string|null} JSON cursor created by this source
+         * @returns {Promise<{comics: Comic[], next: string|null}>}
          */
-        load: async (keyword, options, page) => {
-            let path = `/articles/search?keyword=${encodeURIComponent(keyword || "")}&page=${page || 1}`
-            if (Array.isArray(options) && options[0] === "popular") {
-                path += "&type=popular"
-            }
-            return this.loadList(path)
+        loadNext: async (keyword, options, next) => {
+            return this.loadSearch(keyword, options, 1, next)
         },
+
+        // Search mode is deliberately before sort, so it is easy to find.
         optionList: [
+            {
+                label: "Search Type",
+                options: [
+                    "articles-Articles",
+                    "characters-Characters",
+                    "parodies-Parodies",
+                    "artists-Artists",
+                    "tags-Tags",
+                    "groups-Groups",
+                ],
+            },
             {
                 label: "Sort",
                 options: ["new-Newest", "popular-Popular"],
             },
         ],
+
         enableTagsSuggestions: false,
+    }
+
+    /**
+     * Load either an article title search or the complete list of an entity.
+     * Entity mode is exact-match to avoid returning unrelated works. Multiple
+     * same-name entities are merged and paginated in the cursor.
+     */
+    loadSearch = async (keyword, options, page, next) => {
+        const opts = Array.isArray(options) ? options : []
+        let mode = opts[0] || "articles"
+        let sort = opts[1] || "new"
+        if (["new", "popular"].includes(mode)) {
+            const oldSort = mode
+            mode = opts[1] || "articles"
+            sort = oldSort
+        }
+        if (!["articles", "characters", "parodies", "artists", "tags", "groups"].includes(mode)) {
+            mode = "articles"
+        }
+        sort = sort === "popular" ? "popular" : "new"
+        const query = this.parseEntityKeyword(keyword)
+        if (query.type === "" && mode !== "articles") {
+            throw this.translate("Unknown search namespace")
+        }
+        if (query.type !== "auto" && query.type !== "") {
+            mode = query.type
+        }
+        const isEntity = mode !== "articles" || query.type !== "auto" || query.id !== ""
+        if (!isEntity) {
+            // A plain numeric cursor lets Venera request subsequent pages
+            // without replaying the first page or maintaining hidden state.
+            const number = next === null ? (page || 1) : parseInt(next)
+            if (!Number.isInteger(number) || number < 1) {
+                throw this.translate("Invalid search cursor")
+            }
+            let path = `/articles/search?keyword=${encodeURIComponent(keyword || "")}&page=${number}`
+            if (sort === "popular") {
+                path += "&type=popular"
+            }
+            const result = await this.loadList(path)
+            return {
+                comics: result.comics,
+                maxPage: result.maxPage,
+                next: number < result.maxPage ? String(number + 1) : null,
+            }
+        }
+
+        if (query.id !== "" && query.type === "auto" && mode === "articles") {
+            throw this.translate("Entity namespace required")
+        }
+        const state = next ? this.decodeSearchCursor(next, keyword, mode, sort) : null
+        let entities = state ? state.entities : []
+        if (!state) {
+            if (query.id !== "") {
+                const type = query.type !== "auto" ? query.type : mode
+                entities = [{ id: query.id, name: String(keyword).trim(), type: type }]
+            } else {
+                if (!query.name) {
+                    throw this.translate("Entity name required")
+                }
+                entities = await this.resolveEntity(mode === "articles" ? "auto" : mode, query.name)
+            }
+            if (entities.length === 0) {
+                throw this.translate("Entity not found")
+            }
+            entities = entities.map((entity) => ({
+                id: String(entity.id), name: entity.name, type: entity.type,
+                page: 1, maxPage: 1, done: false,
+            }))
+        }
+        const sortSuffix = sort === "popular" ? "&type=popular" : ""
+        const comics = []
+        const seen = new Set()
+        let pagesLoaded = 0
+        while (comics.length < 30 && pagesLoaded < 5) {
+            let selected = null
+            for (const entity of entities) {
+                if (!entity.done) {
+                    selected = entity
+                    break
+                }
+            }
+            if (!selected) {
+                break
+            }
+            const result = await this.loadList(`/${selected.type}/${selected.id}?page=${selected.page}${sortSuffix}`)
+            selected.maxPage = Math.max(selected.maxPage || 1, result.maxPage)
+            for (const comic of result.comics) {
+                if (!seen.has(comic.id)) {
+                    seen.add(comic.id)
+                    comics.push(comic)
+                }
+            }
+            selected.page++
+            selected.done = selected.page > selected.maxPage || result.comics.length === 0
+            pagesLoaded++
+        }
+        const hasMore = entities.some((entity) => !entity.done)
+        const nextCursor = hasMore ? JSON.stringify({
+            v: 1, keyword: String(keyword), mode: mode, sort: sort, entities: entities,
+        }) : null
+        if (next === null) {
+            return { comics: comics, maxPage: hasMore ? 2 : 1, next: nextCursor }
+        }
+        return { comics: comics, next: nextCursor }
+    }
+
+    decodeSearchCursor(next, keyword, mode, sort) {
+        let state
+        try {
+            state = JSON.parse(next)
+        } catch (e) {
+            throw this.translate("Invalid search cursor")
+        }
+        if (!state || state.v !== 1 || state.keyword !== String(keyword)
+            || state.mode !== mode || state.sort !== sort || !Array.isArray(state.entities)
+            || !state.entities.every((entity) => entity && HentaiPaw.indexTypes.includes(entity.type)
+                && /^\d+$/.test(String(entity.id)) && Number.isInteger(entity.page) && entity.page > 0
+                && Number.isInteger(entity.maxPage) && entity.maxPage > 0 && typeof entity.done === "boolean")) {
+            throw this.translate("Invalid search cursor")
+        }
+        return state
     }
 
     /// single comic related
@@ -805,7 +1253,7 @@ class HentaiPaw extends ComicSource {
                     continue
                 }
                 for (const entity of entities) {
-                    this.entityIndex[`${type}:${entity.name}`] = `${type}/${entity.id}`
+                    this.learnEntityAlias(type, entity.id, entity.name)
                 }
                 tags.set(this.translate(HentaiPaw.entityTypes[type]), entities.map((entity) => entity.name))
                 if (type === "artists") {
@@ -887,6 +1335,7 @@ class HentaiPaw extends ComicSource {
                 const label = HentaiPaw.entityTypes[type]
                 if (namespace === label || namespace === this.translate(label)) {
                     param = this.entityIndex[`${type}:${tag}`]
+                        || this.entityIndex[`${type}:${this.entityNameKey(tag)}`]
                     break
                 }
             }
@@ -926,6 +1375,32 @@ class HentaiPaw extends ComicSource {
     }
 
     settings = {
+        buildEntitySearchIndex: {
+            title: "Build entity search index",
+            type: "callback",
+            buttonText: "Build",
+            callback: async () => {
+                try {
+                    await this.updateEntitySearchIndexes(false)
+                    UI.showMessage(this.translate("Entity search index updated"))
+                } catch (e) {
+                    UI.showMessage(this.translate("Failed to build entity search index"))
+                }
+            },
+        },
+        rebuildEntitySearchIndex: {
+            title: "Rebuild entity search index",
+            type: "callback",
+            buttonText: "Rebuild",
+            callback: async () => {
+                try {
+                    await this.updateEntitySearchIndexes(true)
+                    UI.showMessage(this.translate("Entity search index updated"))
+                } catch (e) {
+                    UI.showMessage(this.translate("Failed to build entity search index"))
+                }
+            },
+        },
         updateEntities: {
             title: "Update category data",
             type: "callback",
@@ -984,6 +1459,24 @@ class HentaiPaw extends ComicSource {
             "Failed to update category data": "更新分类数据失败，请稍后重试",
             "Comic not found": "漫画不存在",
             "Failed to load images": "加载图片失败",
+            "Search Type": "搜索类型",
+            "Articles": "作品",
+            "Characters": "角色",
+            "Parodies": "原作",
+            "Artists": "作者",
+            "Tags": "标签",
+            "Groups": "团队",
+            "Build entity search index": "建立实体搜索索引",
+            "Rebuild entity search index": "重建实体搜索索引",
+            "Build": "建立",
+            "Rebuild": "重建",
+            "Entity search index updated": "实体搜索索引已更新",
+            "Failed to build entity search index": "索引建立失败，进度已保存，可稍后重试",
+            "Entity not found": "未找到完全匹配的实体，请检查名称或先建立索引",
+            "Entity name required": "请输入实体名称",
+            "Entity namespace required": "请指定角色、作者、原作、标签或团队",
+            "Unknown search namespace": "未知的搜索命名空间",
+            "Invalid search cursor": "搜索游标无效，请重新搜索"
         },
         "zh_TW": {
             "Trending": "趨勢排名",
@@ -1023,6 +1516,24 @@ class HentaiPaw extends ComicSource {
             "Failed to update category data": "更新分類資料失敗，請稍後重試",
             "Comic not found": "漫畫不存在",
             "Failed to load images": "載入圖片失敗",
+            "Search Type": "搜尋類型",
+            "Articles": "作品",
+            "Characters": "角色",
+            "Parodies": "原作",
+            "Artists": "作者",
+            "Tags": "標籤",
+            "Groups": "團隊",
+            "Build entity search index": "建立實體搜尋索引",
+            "Rebuild entity search index": "重建實體搜尋索引",
+            "Build": "建立",
+            "Rebuild": "重建",
+            "Entity search index updated": "實體搜尋索引已更新",
+            "Failed to build entity search index": "索引建立失敗，進度已儲存，可稍後重試",
+            "Entity not found": "未找到完全符合的實體，請檢查名稱或先建立索引",
+            "Entity name required": "請輸入實體名稱",
+            "Entity namespace required": "請指定角色、作者、原作、標籤或團隊",
+            "Unknown search namespace": "未知的搜尋命名空間",
+            "Invalid search cursor": "搜尋游標無效，請重新搜尋"
         },
     }
 }
