@@ -25,7 +25,7 @@ class HentaiPaw extends ComicSource {
 
     key = "hentaipaw"
 
-    version = "1.1.1"
+    version = "1.1.2"
 
     minAppVersion = "1.6.0"
 
@@ -35,6 +35,9 @@ class HentaiPaw extends ComicSource {
     baseUrl = "https://zh.hentaipaw.com"
 
     cdnBase = "https://cdn.imagedeliveries.com"
+
+    /// user agent of the image requests, the one the app sends by default
+    imageUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36"
 
     /// entity types of the site -> namespace in comic details
     static entityTypes = {
@@ -194,6 +197,17 @@ class HentaiPaw extends ComicSource {
         }
         const body = typeof res.body === "string" ? res.body : ""
         return body.includes("cf_chl_opt") || body.includes("challenge-platform")
+    }
+
+    /**
+     * Whether a value of the src of a page can be requested directly.
+     * The app downloads the pages of a comic without rewriting their urls, so
+     * an empty or relative one can never be fetched.
+     * @param url {string} - src of a page of the viewer
+     * @returns {boolean}
+     */
+    isImageUrl(url) {
+        return typeof url === "string" && /^https?:\/\/[^\s]/i.test(url)
     }
 
     // -------------------------------------------------------- page parsing
@@ -1465,7 +1479,11 @@ class HentaiPaw extends ComicSource {
             const images = []
             if (slides !== null) {
                 for (const slide of slides) {
-                    if (slide && typeof slide.src === "string") {
+                    // Only absolute urls can be fetched. The app does not skip
+                    // an image it cannot download, it fails the completeness
+                    // check of the whole comic with it, so an entry that is
+                    // never going to be downloadable has to be left out here.
+                    if (slide && typeof slide.src === "string" && this.isImageUrl(slide.src)) {
                         images.push(slide.src)
                     }
                 }
@@ -1483,8 +1501,17 @@ class HentaiPaw extends ComicSource {
          * @returns {ImageLoadingConfig | Promise<ImageLoadingConfig>}
          */
         onImageLoad: (url, comicId, epId) => {
+            // The app only fills in its own browser user agent when a source
+            // returns no header at all, so it has to be sent here as well.
+            // Without it every page is requested as "venera/<version>", which
+            // the cdn can refuse. One refused page is enough to make the whole
+            // download fail its completeness check, and a comic that failed
+            // that check never reaches the library.
             return {
-                headers: { "Referer": this.baseUrl + "/" },
+                headers: {
+                    "Referer": this.baseUrl + "/",
+                    "User-Agent": this.imageUserAgent,
+                },
             }
         },
         // {string?} - regex string, used to identify comic id from user input

@@ -132,6 +132,7 @@ return async function (hasPages, live) {
     const suite = createSuite()
     suite.setLog((message) => sendMessage({ method: "console", text: message }))
     suite.runUnit(source)
+    await suite.runImageConfig(source)
     await suite.runSearchMock(source)
     await suite.runIndexBuilderMock(source)
     await suite.runLocalizedEntityMock(source)

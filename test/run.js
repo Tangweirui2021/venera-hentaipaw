@@ -168,6 +168,7 @@ async function main() {
     suite.setLog((message) => console.log(message))
 
     suite.runUnit(source)
+    await suite.runImageConfig(source)
     await suite.runSearchMock(source)
     await suite.runIndexBuilderMock(source)
     await suite.runLocalizedEntityMock(source)

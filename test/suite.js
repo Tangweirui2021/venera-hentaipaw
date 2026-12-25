@@ -81,6 +81,66 @@ function createSuite() {
         }
     }
 
+    /**
+     * Network-independent tests for the requests of the images.
+     *
+     * The app only fills in its own browser user agent when a source returns
+     * no header at all, so a source that sends a referer has to send the user
+     * agent itself. And a page it cannot fetch is not skipped by the app, it
+     * fails the completeness check of the whole comic with it, so a url that
+     * is never going to be downloadable must not reach the app.
+     */
+    async function runImageConfig(source) {
+        log("[unit: image requests]")
+        const headers = source.comic.onImageLoad("https://cdn.example/1.webp", "1", null).headers
+        same(typeof headers, "object", "onImageLoad returns headers")
+        same(headers["Referer"], source.baseUrl + "/", "onImageLoad referer")
+        check(
+            typeof headers["User-Agent"] === "string" && /^Mozilla\/5\.0 \(/.test(headers["User-Agent"]),
+            "onImageLoad sends a browser user agent"
+        )
+
+        same(source.isImageUrl("https://cdn.example/1.webp"), true, "absolute https url")
+        same(source.isImageUrl("http://cdn.example/1.webp"), true, "absolute http url")
+        same(source.isImageUrl("//cdn.example/3.webp"), false, "protocol relative url")
+        same(source.isImageUrl("/2.webp"), false, "relative url")
+        same(source.isImageUrl(""), false, "empty url")
+        same(source.isImageUrl(null), false, "null url")
+        same(source.isImageUrl(undefined), false, "missing url")
+
+        const oldGet = source.get
+        const oldParsePage = source.parsePage
+        try {
+            source.get = () => Promise.resolve("<viewer>")
+            source.parsePage = () => ({
+                slides: [
+                    { src: "https://cdn.example/1.webp" },
+                    { src: "" },
+                    { src: "/2.webp" },
+                    { src: "//cdn.example/3.webp" },
+                    null,
+                    {},
+                    { src: 7 },
+                    { src: "https://cdn.example/4.webp" },
+                ],
+            })
+            const ep = await source.comic.loadEp("4330719")
+            same(ep.images.length, 2, "only fetchable urls are kept")
+            same(ep.images.join("|"), "https://cdn.example/1.webp|https://cdn.example/4.webp", "kept urls")
+
+            // A comic without a single page is an error, not a download that
+            // completes with nothing in it.
+            source.parsePage = () => ({ slides: [{ src: "" }] })
+            await source.comic.loadEp("4330719")
+            check(false, "a comic without a fetchable page throws")
+        } catch (e) {
+            check(typeof e === "string" && e.length > 0, "a comic without a fetchable page throws")
+        } finally {
+            source.get = oldGet
+            source.parsePage = oldParsePage
+        }
+    }
+
     /** Network-independent tests for entity search and cursor handling. */
     function runUnit(source) {
         log("[unit: entity search]")
@@ -590,6 +650,7 @@ function createSuite() {
         same: same,
         runOffline: runOffline,
         runUnit: runUnit,
+        runImageConfig: runImageConfig,
         runSearchMock: runSearchMock,
         runIndexBuilderMock: runIndexBuilderMock,
         runLocalizedEntityMock: runLocalizedEntityMock,
